@@ -1,9 +1,10 @@
 """オーケストレーション層。各層を呼び出すだけの薄い実装。"""
 
-import time
+import sys
 from datetime import date, timedelta
 
 import pandas as pd
+import requests
 
 from jstock.config import Config
 from jstock.ingestion.shikiho_loader import load_shikiho
@@ -36,8 +37,8 @@ def _build_rationale(
 # J-Quantsの無料プランは直近約12週間分の株価データが配信対象外(実測で確認済み)。
 # そのため「今日」を起点にすると確実に空振りするので、配信遅延を見込んだ日付を起点にする。
 _FREE_PLAN_DELAY_DAYS = 90
-# 日次リクエストを連続発行すると429(レート制限)になるため間隔を空ける(実測で確認済み)。
-_REQUEST_INTERVAL_SEC = 1.5
+# リトライ後も取得できなかった日がこの割合を超えたら、データ不足としてビルドを失敗させる。
+_MAX_FAILED_DAY_RATIO = 0.25
 
 
 def fetch_sector_momentum_map(
@@ -53,14 +54,26 @@ def fetch_sector_momentum_map(
 
     anchor = date.today() - timedelta(days=anchor_delay_days)
     quotes_frames: list[pd.DataFrame] = []
+    weekdays = 0
+    failed_days: list[str] = []
     for offset in range(lookback_calendar_days):
         day = anchor - timedelta(days=offset)
         if day.weekday() >= 5:
             continue
-        df = fetch_daily_quotes(api_key, day.isoformat())
+        weekdays += 1
+        try:
+            df = fetch_daily_quotes(api_key, day.isoformat())
+        except requests.RequestException as exc:
+            # 1日分の取得失敗でダッシュボード全体を落とさない(リトライ後も失敗した日だけ欠損扱い)
+            print(f"[warn] {day.isoformat()} の株価取得に失敗したためスキップします: {exc}", file=sys.stderr)
+            failed_days.append(day.isoformat())
+            df = pd.DataFrame()
         if not df.empty:
             quotes_frames.append(df)
-        time.sleep(_REQUEST_INTERVAL_SEC)
+    if weekdays and len(failed_days) > weekdays * _MAX_FAILED_DAY_RATIO:
+        raise RuntimeError(
+            f"株価取得の失敗が多すぎます({len(failed_days)}/{weekdays}日): {', '.join(failed_days)}"
+        )
     if not quotes_frames:
         return {}
 

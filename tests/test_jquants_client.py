@@ -47,3 +47,53 @@ def test_sector_by_code_from_listed_info_maps_s33nm():
 
 def test_sector_by_code_from_listed_info_empty_input_returns_empty_dict():
     assert sector_by_code_from_listed_info(pd.DataFrame()) == {}
+
+
+def _status_response(status: int) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status
+    resp.headers = {}
+    return resp
+
+
+@patch("jstock.sector.jquants_client.time.sleep")
+@patch("jstock.sector.jquants_client.requests.get")
+def test_retries_on_5xx_then_succeeds(mock_get: MagicMock, _sleep: MagicMock):
+    ok = _fake_response({"data": [{"Code": "10000"}]})
+    ok.status_code = 200
+    mock_get.side_effect = [_status_response(503), ok]
+    df = fetch_listed_info("dummy-key")
+    assert mock_get.call_count == 2
+    assert list(df["Code"]) == ["10000"]
+
+
+@patch("jstock.sector.jquants_client.time.sleep")
+@patch("jstock.sector.jquants_client.requests.get")
+def test_retries_on_timeout_then_succeeds(mock_get: MagicMock, _sleep: MagicMock):
+    import requests
+
+    ok = _fake_response({"data": [{"Code": "10000"}]})
+    ok.status_code = 200
+    mock_get.side_effect = [requests.Timeout(), ok]
+    df = fetch_listed_info("dummy-key")
+    assert mock_get.call_count == 2
+    assert list(df["Code"]) == ["10000"]
+
+
+@patch("jstock.sector.jquants_client.requests.get")
+def test_429_waits_at_least_a_minute_before_retry(mock_get: MagicMock):
+    ok = _fake_response({"data": [{"Code": "10000"}]})
+    ok.status_code = 200
+    mock_get.side_effect = [_status_response(429), ok]
+    waits: list[float] = []
+    with patch("jstock.sector.jquants_client.time.sleep", side_effect=waits.append):
+        fetch_listed_info("dummy-key")
+    assert max(waits) >= 60
+
+
+def test_plan_requests_are_spaced_for_free_plan_limit():
+    from jstock.sector import jquants_client
+
+    # Free(5回/分)なら12秒以上空ける。財務枠(60回/分)は約1秒。
+    assert jquants_client._min_interval_sec("https://api.jquants.com/v2/equities/bars/daily") >= 12
+    assert jquants_client._min_interval_sec("https://api.jquants.com/v2/fins/summary") < 2
