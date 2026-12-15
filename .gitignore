@@ -7,3 +7,4 @@ data/shikiho/*
 !data/shikiho/.gitkeep
 data/sent_signals.json
 logs/
+.cache/

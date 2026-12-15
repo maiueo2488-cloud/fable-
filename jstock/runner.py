@@ -1,7 +1,9 @@
 """オーケストレーション層。各層を呼び出すだけの薄い実装。"""
 
+import os
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 
 import pandas as pd
 import requests
@@ -37,6 +39,41 @@ def _build_rationale(
 # J-Quantsの無料プランは直近約12週間分の株価データが配信対象外(実測で確認済み)。
 # そのため「今日」を起点にすると確実に空振りするので、配信遅延を見込んだ日付を起点にする。
 _FREE_PLAN_DELAY_DAYS = 90
+# 無料プランの株価は12週間以上前の確定データなので、一度取った日は変わらない。
+# JQUANTS_CACHE_DIR が設定されていれば日ごとにCSVで保存し、次回からはAPIを呼ばずに読む。
+_CACHE_COLUMNS = ["Code", "Date", "Close", "Volume"]
+
+
+def _cache_dir() -> Path | None:
+    value = os.getenv("JQUANTS_CACHE_DIR", "").strip()
+    return Path(value) if value else None
+
+
+def _load_or_fetch_day(api_key: str, day: date, cache_dir: Path | None) -> pd.DataFrame:
+    path = cache_dir / f"bars_{day.isoformat()}.csv.gz" if cache_dir else None
+    if path is not None and path.exists():
+        return pd.read_csv(path, dtype={"Code": str})
+    df = fetch_daily_quotes(api_key, day.isoformat())
+    if not df.empty:
+        df = df[[c for c in _CACHE_COLUMNS if c in df.columns]]
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        (df if not df.empty else pd.DataFrame(columns=_CACHE_COLUMNS)).to_csv(path, index=False)
+    return df
+
+
+def _prune_cache(cache_dir: Path | None, oldest: date) -> None:
+    if cache_dir is None or not cache_dir.exists():
+        return
+    for path in cache_dir.glob("bars_*.csv.gz"):
+        try:
+            day = date.fromisoformat(path.name[len("bars_") : -len(".csv.gz")])
+        except ValueError:
+            continue
+        if day < oldest:
+            path.unlink()
+
+
 # リトライ後も取得できなかった日がこの割合を超えたら、データ不足としてビルドを失敗させる。
 _MAX_FAILED_DAY_RATIO = 0.25
 
@@ -53,6 +90,8 @@ def fetch_sector_momentum_map(
     sector_by_code = sector_by_code_from_listed_info(listed_info)
 
     anchor = date.today() - timedelta(days=anchor_delay_days)
+    cache_dir = _cache_dir()
+    _prune_cache(cache_dir, anchor - timedelta(days=lookback_calendar_days))
     quotes_frames: list[pd.DataFrame] = []
     weekdays = 0
     failed_days: list[str] = []
@@ -62,7 +101,7 @@ def fetch_sector_momentum_map(
             continue
         weekdays += 1
         try:
-            df = fetch_daily_quotes(api_key, day.isoformat())
+            df = _load_or_fetch_day(api_key, day, cache_dir)
         except requests.RequestException as exc:
             # 1日分の取得失敗でダッシュボード全体を落とさない(リトライ後も失敗した日だけ欠損扱い)
             print(f"[warn] {day.isoformat()} の株価取得に失敗したためスキップします: {exc}", file=sys.stderr)
